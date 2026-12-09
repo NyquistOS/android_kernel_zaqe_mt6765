@@ -146,6 +146,47 @@ static int cst3xx_i2c_read_register(struct i2c_client *client, u16 reg,
 	return err;
 }
 
+static int cst328_firmware_info(struct i2c_client *client)
+{
+	int err;
+	u32 tmp;
+	unsigned char buf[4];
+
+	/*
+	 * Tests suggest this command needed to read firmware regs.
+	 */
+	put_unaligned_le16(CST3XX_FIRMWARE_INFO_START_CMD, buf);
+	err = cst3xx_i2c_write(client, buf, 2);
+	if (err)
+		return err;
+
+	usleep_range(10000, 11000);
+
+	/* Read firmware version and test if firmware missing. */
+	err = cst3xx_i2c_read_register(client, CST3XX_FIRMWARE_VERSION_REG,
+				       buf, 4);
+	if (err)
+		return err;
+
+	tmp = get_unaligned_le32(buf);
+	if (tmp == CST3XX_FIRMWARE_VER_INVALID_VAL) {
+		dev_err(&client->dev, "Device firmware missing\n");
+		return -ENODEV;
+	}
+
+	/*
+	 * Tests suggest cmd required to exit reading firmware regs.
+	 */
+	put_unaligned_le16(CST3XX_FIRMWARE_INFO_END_CMD, buf);
+	err = cst3xx_i2c_write(client, buf, 2);
+	if (err)
+		return err;
+
+	usleep_range(5000, 6000);
+
+	return 0;
+}
+
 static int cst3xx_firmware_info(struct i2c_client *client)
 {
 	struct hynitron_ts_data *ts_data = i2c_get_clientdata(client);
@@ -314,6 +355,19 @@ static void cst3xx_touch_report(struct i2c_client *client)
 
 	touch_cnt = buf[5] & CST3XX_TOUCH_COUNT_MASK;
 	/*
+	 * The touch count field is 7 bits wide (0-127) but the data buffer
+	 * only holds max_touch_num slots. Garbage read back from the
+	 * controller while it is powering down (e.g. on screen off, when the
+	 * panel/touch rail collapses) can carry a large count that would make
+	 * end_byte / idx index far past buf[28] -> out-of-bounds stack access
+	 * and a kernel panic. Reject anything above the supported slot count.
+	 */
+	if (touch_cnt > ts_data->chip->max_touch_num) {
+		dev_err(&client->dev, "cst3xx invalid touch count %u\n",
+			touch_cnt);
+		return;
+	}
+	/*
 	 * Check the check bit of the last touch slot. The check bit is
 	 * always present after touch point 1 for valid data, and then
 	 * appears as the last byte after all other touch data.
@@ -436,9 +490,11 @@ static int hyn_probe(struct i2c_client *client)
 
 	hyn_reset_proc(client, 60);
 
-	err = ts_data->chip->bootloader_enter(client);
-	if (err < 0)
-		return err;
+	if (ts_data->chip->bootloader_enter) {
+		err = ts_data->chip->bootloader_enter(client);
+		if (err < 0)
+			return err;
+	}
 
 	err = ts_data->chip->init_input(client);
 	if (err < 0)
@@ -469,6 +525,14 @@ static const struct hynitron_ts_chip_data cst3xx_data = {
 	.report_touch		= &cst3xx_touch_report,
 };
 
+static const struct hynitron_ts_chip_data cst328_data = {
+	.max_touch_num		= 5,
+	.ic_chkcode		= 0xcaca0000,
+	.firmware_info		= &cst328_firmware_info,
+	.init_input		= &cst3xx_input_dev_int,
+	.report_touch		= &cst3xx_touch_report,
+};
+
 static const struct i2c_device_id hyn_tpd_id[] = {
 	{ .name = "hynitron_ts", 0 },
 	{ /* sentinel */ },
@@ -476,6 +540,7 @@ static const struct i2c_device_id hyn_tpd_id[] = {
 MODULE_DEVICE_TABLE(i2c, hyn_tpd_id);
 
 static const struct of_device_id hyn_dt_match[] = {
+	{ .compatible = "hynitron,cst328", .data = &cst328_data },
 	{ .compatible = "hynitron,cst340", .data = &cst3xx_data },
 	{ /* sentinel */ },
 };
