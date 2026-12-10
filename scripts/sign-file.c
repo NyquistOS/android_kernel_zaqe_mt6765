@@ -47,11 +47,19 @@
  * the signature message.  Nor do such older versions of OpenSSL support
  * signing with anything other than SHA1 - so we're stuck with that if such is
  * the case.
+ *
+ * BoringSSL has no CMS either, and its PKCS7_sign() always makes an RSA
+ * SHA-256 signature, whatever digest is asked for.
  */
 #if defined(LIBRESSL_VERSION_NUMBER) || \
 	OPENSSL_VERSION_NUMBER < 0x10000000L || \
 	defined(OPENSSL_NO_CMS)
 #define USE_PKCS7
+#ifdef OPENSSL_IS_BORINGSSL
+#define PKCS7_HASH "sha256"
+#else
+#define PKCS7_HASH "sha1"
+#endif
 #endif
 #ifndef USE_PKCS7
 #include <openssl/cms.h>
@@ -289,9 +297,9 @@ int main(int argc, char **argv)
 	}
 
 #ifdef USE_PKCS7
-	if (strcmp(hash_algo, "sha1") != 0) {
-		fprintf(stderr, "sign-file: %s only supports SHA1 signing\n",
-			OPENSSL_VERSION_TEXT);
+	if (strcmp(hash_algo, PKCS7_HASH) != 0) {
+		fprintf(stderr, "sign-file: %s only supports %s signing\n",
+			OPENSSL_VERSION_TEXT, PKCS7_HASH);
 		exit(3);
 	}
 #endif
