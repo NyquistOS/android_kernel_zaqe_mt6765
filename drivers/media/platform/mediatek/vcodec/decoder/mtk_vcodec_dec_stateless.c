@@ -720,6 +720,29 @@ const struct mtk_vcodec_dec_pdata mtk_vdec_8183_pdata = {
 	.hw_arch = MTK_VDEC_PURE_SINGLE_CORE,
 };
 
+/* MT6765: no co-processor, the CPU programs the decoder core directly. */
+const struct mtk_vcodec_dec_pdata mtk_vdec_6765_pdata = {
+	.init_vdec_params = mtk_init_vdec_params,
+	.ctrls_setup = mtk_vcodec_dec_ctrls_setup,
+	.vdec_vb2_ops = &mtk_vdec_request_vb2_ops,
+	.vdec_formats = mtk_video_formats,
+	.num_formats = &num_formats,
+	.default_out_fmt = &default_out_format,
+	.default_cap_fmt = &default_cap_format,
+	.uses_stateless_api = true,
+	.worker = mtk_vdec_worker,
+	.flush_decoder = mtk_vdec_flush_decoder,
+	.cap_to_disp = mtk_vdec_stateless_cap_to_disp,
+	.get_cap_buffer = vdec_get_cap_buffer,
+	.is_subdev_supported = false,
+	.hw_arch = MTK_VDEC_PURE_SINGLE_CORE,
+	.no_firmware = true,
+	.nofw_capability = MTK_VDEC_FORMAT_H264_SLICE | MTK_VDEC_FORMAT_MM21 |
+			   VCODEC_CAPABILITY_4K_DISABLED,
+	.hw_active_mask = BIT(12),
+	.hw_active_high = true,
+};
+
 /* This platform data is used for one lat and one core architecture. */
 const struct mtk_vcodec_dec_pdata mtk_lat_sig_core_pdata = {
 	.init_vdec_params = mtk_init_vdec_params,
