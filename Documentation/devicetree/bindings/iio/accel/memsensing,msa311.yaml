@@ -29,6 +29,9 @@ properties:
 
   vdd-supply: true
 
+  mount-matrix:
+    description: an optional 3x3 mounting rotation matrix.
+
 required:
   - compatible
   - reg
@@ -48,5 +51,8 @@ examples:
             interrupt-parent = <&gpio_intc>;
             interrupts = <29 IRQ_TYPE_EDGE_RISING>;
             vdd-supply = <&vcc_5v>;
+            mount-matrix = "1",  "0",  "0",
+                           "0", "-1",  "0",
+                           "0",  "0", "-1";
         };
     };
