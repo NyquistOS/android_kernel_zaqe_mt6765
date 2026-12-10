@@ -49,4 +49,6 @@ mtk_vcodec_fw_scp_init(void *priv, enum mtk_vcodec_fw_use fw_use)
 }
 #endif /* CONFIG_VIDEO_MEDIATEK_VCODEC_SCP */
 
+struct mtk_vcodec_fw *mtk_vcodec_fw_none_init(void *priv, enum mtk_vcodec_fw_use fw_use);
+
 #endif /* _MTK_VCODEC_FW_PRIV_H_ */

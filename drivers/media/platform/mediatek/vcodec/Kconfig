@@ -5,18 +5,27 @@ config VIDEO_MEDIATEK_VCODEC_SCP
 config VIDEO_MEDIATEK_VCODEC_VPU
 	bool
 
+config VIDEO_MEDIATEK_VCODEC_NOFW
+	bool "Mediatek decoders without a video co-processor (MT6765)"
+	depends on ARCH_MEDIATEK || COMPILE_TEST
+	help
+	  Support decoder cores that are driven directly by the CPU, with no
+	  VPU or SCP firmware, as found on MT6765. This also allows building
+	  the driver on vendor kernels whose IOMMU and SMI drivers are not
+	  the upstream ones.
+
 config VIDEO_MEDIATEK_VCODEC
 	tristate "Mediatek Video Codec driver"
 	depends on V4L_MEM2MEM_DRIVERS
-	depends on MTK_IOMMU || COMPILE_TEST
+	depends on MTK_IOMMU || VIDEO_MEDIATEK_VCODEC_NOFW || COMPILE_TEST
 	depends on VIDEO_DEV
 	depends on ARCH_MEDIATEK || COMPILE_TEST
-	depends on VIDEO_MEDIATEK_VPU || MTK_SCP
+	depends on VIDEO_MEDIATEK_VPU || MTK_SCP || VIDEO_MEDIATEK_VCODEC_NOFW
 	# The two following lines ensure we have the same state ("m" or "y") as
 	# our dependencies, to avoid missing symbols during link.
 	depends on VIDEO_MEDIATEK_VPU || !VIDEO_MEDIATEK_VPU
 	depends on MTK_SCP || !MTK_SCP
-	depends on MTK_SMI || (COMPILE_TEST && MTK_SMI=n)
+	depends on MTK_SMI || VIDEO_MEDIATEK_VCODEC_NOFW || (COMPILE_TEST && MTK_SMI=n)
 	select VIDEOBUF2_DMA_CONTIG
 	select V4L2_MEM2MEM_DEV
 	select VIDEO_MEDIATEK_VCODEC_VPU if VIDEO_MEDIATEK_VPU

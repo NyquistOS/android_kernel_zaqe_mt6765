@@ -14,6 +14,7 @@ struct mtk_vcodec_enc_dev;
 enum mtk_vcodec_fw_type {
 	VPU,
 	SCP,
+	NO_FW,
 };
 
 enum mtk_vcodec_fw_use {
