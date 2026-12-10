@@ -27,6 +27,7 @@ void mt6765_vdec_hw_get(struct mt6765_vdec_hw *hw, struct mtk_vcodec_dec_ctx *ct
 	hw->avld = dev->reg_base[VDEC_AD];
 	hw->amv = dev->reg_base[VDEC_AV];
 	hw->pp = dev->reg_base[VDEC_PP];
+	hw->hevc = dev->reg_base[VDEC_HEVC_VLD];
 	hw->sys = dev->vdecsys_regmap;
 	hw->dev = &dev->plat_dev->dev;
 }

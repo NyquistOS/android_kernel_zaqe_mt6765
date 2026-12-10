@@ -9,8 +9,9 @@
  * ref_pic_list_modification(), pred_weight_table() and the headers of the
  * remaining slices, and decodes the whole picture in one run.
  *
- * Status: bring-up code. Frame pictures only (PAFF fields are rejected),
- * no FMO/ASO, 8-bit 4:2:0 only.
+ * Frame, MBAFF and field (PAFF) pictures are supported; the two fields of a
+ * frame are decoded into the same capture buffer, one request each. FMO/ASO
+ * and anything other than 8-bit 4:2:0 are not supported by the core.
  */
 
 #include <linux/iopoll.h>
@@ -27,7 +28,7 @@
 #include "vdec_h264_req_common.h"
 #include "vdec_mt6765_hw.h"
 
-#define MT6765_H264_MAX_FRAME_REFS	16
+#define MT6765_H264_MAX_LIST_REFS	32
 #define MT6765_H264_MAX_CAP_BUFS	32
 
 enum mt6765_h264_slice_type {
@@ -75,6 +76,7 @@ struct vdec_h264_mt6765_inst {
 
 	unsigned int width_mbs;
 	unsigned int height_mbs;
+	bool direct_8x8;
 	unsigned int num_pics;
 };
 
@@ -82,9 +84,10 @@ struct mt6765_h264_ref {
 	dma_addr_t y;
 	dma_addr_t mv;
 	u32 slot;
-	u32 pic_num;
+	u32 pic_num;	/* PicNum or LongTermPicNum, as the current picture sees it */
 	s32 top_poc;
 	s32 bottom_poc;
+	u8 fields;	/* V4L2_H264_{TOP,BOTTOM}_FIELD_REF or V4L2_H264_FRAME_REF */
 	bool long_term;
 };
 
@@ -230,9 +233,6 @@ static int vdec_h264_mt6765_parse_shdr_head(struct vdec_h264_mt6765_inst *inst,
 		if (sh->field_pic)
 			sh->bottom_field = mt6765_vdec_bits(hw, 1);
 	}
-	if (sh->field_pic)
-		return -EOPNOTSUPP;	/* TODO: PAFF */
-
 	if (idr)
 		mt6765_vdec_ue(hw);	/* idr_pic_id */
 
@@ -269,6 +269,12 @@ static int vdec_h264_mt6765_parse_shdr_head(struct vdec_h264_mt6765_inst *inst,
 	if (sh->frame_num != dp->frame_num)
 		dev_warn(hw->dev, "frame_num mismatch: stream %u, params %u\n",
 			 sh->frame_num, dp->frame_num);
+	if (sh->field_pic != !!(dp->flags & V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC) ||
+	    (sh->field_pic &&
+	     sh->bottom_field != !!(dp->flags & V4L2_H264_DECODE_PARAM_FLAG_BOTTOM_FIELD))) {
+		dev_err(hw->dev, "picture structure differs from the decode parameters\n");
+		return -EINVAL;
+	}
 
 	return 0;
 }
@@ -405,6 +411,11 @@ static void vdec_h264_mt6765_set_shdr1(struct vdec_h264_mt6765_inst *inst,
 	writel(val, hw->avld + AVLD_SHDR1);
 }
 
+/*
+ * POC word of one field of a reference. Frame references take two words,
+ * one per field, and say which field comes first; field references take
+ * one word and do not.
+ */
 static u32 vdec_h264_mt6765_poc_word(const struct mt6765_h264_ref *ref, bool bottom)
 {
 	u32 val;
@@ -415,20 +426,15 @@ static u32 vdec_h264_mt6765_poc_word(const struct mt6765_h264_ref *ref, bool bot
 		val |= AMV_POC_BOTTOM;
 	if (ref->long_term)
 		val |= AMV_POC_LONG_TERM;
-	if (ref->top_poc <= ref->bottom_poc)
+	if (ref->fields == V4L2_H264_FRAME_REF && ref->top_poc <= ref->bottom_poc)
 		val |= AMV_POC_TOP_FIRST;
 
 	return val;
 }
 
-static u32 vdec_h264_mt6765_picnum(const struct mt6765_h264_ref *ref)
-{
-	return (ref->pic_num & GENMASK(18, 0)) |
-	       (ref->long_term ? AVLD_PICNUM_LONG_TERM : 0);
-}
-
 static int vdec_h264_mt6765_get_ref(struct vdec_h264_mt6765_inst *inst,
 				    const struct v4l2_ctrl_h264_decode_params *dp,
+				    const struct v4l2_h264_reflist_builder *builder,
 				    const struct v4l2_h264_reference *r,
 				    struct mt6765_h264_ref *ref)
 {
@@ -437,6 +443,7 @@ static int vdec_h264_mt6765_get_ref(struct vdec_h264_mt6765_inst *inst,
 	struct vb2_buffer *vb;
 	struct mtk_vcodec_mem *mv;
 	dma_addr_t c;
+	int num;
 
 	vq = v4l2_m2m_get_vq(inst->ctx->m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	vb = vb2_find_buffer(vq, e->reference_ts);
@@ -450,18 +457,56 @@ static int vdec_h264_mt6765_get_ref(struct vdec_h264_mt6765_inst *inst,
 	ref->y = vb2_dma_contig_plane_dma_addr(vb, 0);
 	c = vb->num_planes > 1 ? vb2_dma_contig_plane_dma_addr(vb, 1) :
 				 ref->y + inst->chroma_offset;
-	if (c - ref->y != inst->chroma_offset)
+	if (c != ref->y && c - ref->y != inst->chroma_offset)
 		dev_warn_once(inst->hw.dev,
 			      "reference chroma offset differs from the current picture\n");
 
 	ref->mv = mv->dma_addr;
 	ref->slot = vb->index;
-	ref->pic_num = e->pic_num;
 	ref->top_poc = e->top_field_order_cnt;
 	ref->bottom_poc = e->bottom_field_order_cnt;
-	ref->long_term = e->flags & V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM;
+	ref->fields = r->fields;
+	ref->long_term = builder->refs[r->index].longterm;
+
+	/*
+	 * FrameNumWrap or LongTermFrameIdx (8.2.4.1). Fields count twice,
+	 * plus one for the parity of the current field.
+	 */
+	num = builder->refs[r->index].frame_num;
+	if (builder->cur_pic_fields != V4L2_H264_FRAME_REF)
+		num = 2 * num + (r->fields == builder->cur_pic_fields);
+	ref->pic_num = num;
 
 	return 0;
+}
+
+/* Program list entry @i of one of the three lists. */
+static void vdec_h264_mt6765_set_entry(struct vdec_h264_mt6765_inst *inst,
+				       const struct mt6765_h264_ref *ref,
+				       unsigned int i, u32 mc_list,
+				       u32 avld_picnum, u32 amv_poc,
+				       u32 mc_bottom_mask)
+{
+	struct mt6765_vdec_hw *hw = &inst->hw;
+	u32 picnum = (ref->pic_num & GENMASK(18, 0)) |
+		     (ref->long_term ? AVLD_PICNUM_LONG_TERM : 0);
+
+	writel(lower_32_bits(ref->y), hw->mc + mc_list + 4 * i);
+	writel(picnum, hw->avld + avld_picnum + 4 * i);
+
+	switch (ref->fields) {
+	case V4L2_H264_TOP_FIELD_REF:
+		writel(vdec_h264_mt6765_poc_word(ref, false), hw->amv + amv_poc + 4 * i);
+		break;
+	case V4L2_H264_BOTTOM_FIELD_REF:
+		writel(vdec_h264_mt6765_poc_word(ref, true), hw->amv + amv_poc + 4 * i);
+		mt6765_setbits(hw->mc + mc_bottom_mask, BIT(i));
+		break;
+	default:
+		writel(vdec_h264_mt6765_poc_word(ref, false), hw->amv + amv_poc + 8 * i);
+		writel(vdec_h264_mt6765_poc_word(ref, true), hw->amv + amv_poc + 8 * i + 4);
+		break;
+	}
 }
 
 static int vdec_h264_mt6765_set_lists(struct vdec_h264_mt6765_inst *inst,
@@ -472,15 +517,18 @@ static int vdec_h264_mt6765_set_lists(struct vdec_h264_mt6765_inst *inst,
 {
 	struct mt6765_vdec_hw *hw = &inst->hw;
 	struct v4l2_h264_reflist_builder builder;
-	struct v4l2_h264_reference p0[V4L2_H264_REF_LIST_LEN];
-	struct v4l2_h264_reference b0[V4L2_H264_REF_LIST_LEN];
-	struct v4l2_h264_reference b1[V4L2_H264_REF_LIST_LEN];
+	struct v4l2_h264_reference l0[V4L2_H264_REF_LIST_LEN];
+	struct v4l2_h264_reference l1[V4L2_H264_REF_LIST_LEN];
+	bool direct_8x8 = sps->flags & V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE;
+	u32 max_frame_num = 1 << (sps->log2_max_frame_num_minus4 + 4);
+	/* Offset of the bottom half of a co-located MV buffer, 16-byte units */
+	u32 col_bottom = direct_8x8 ? 2 : 4;
 	struct mt6765_h264_ref ref;
 	u32 val;
 	int i, n, ret;
 
 	v4l2_h264_init_reflist_builder(&builder, dp, sps, inst->dpb);
-	n = min_t(int, builder.num_valid, MT6765_H264_MAX_FRAME_REFS);
+	n = min_t(int, builder.num_valid, MT6765_H264_MAX_LIST_REFS);
 
 	/* Default every entry to the current picture. */
 	writel(0, hw->mc + MC_P_BOTTOM_MASK);
@@ -489,8 +537,11 @@ static int vdec_h264_mt6765_set_lists(struct vdec_h264_mt6765_inst *inst,
 					!(val & BIT(0)), 1, 1000);
 	if (ret)
 		return ret;
-	writel(1 << (sps->log2_max_frame_num_minus4 + 4), hw->avld + AVLD_MAX_FRAME_NUM);
-	writel(sh->frame_num, hw->avld + AVLD_CURR_PIC_NUM);
+	/* PicNum counts fields when decoding a field (8.2.4.1). */
+	writel(sh->field_pic ? 2 * max_frame_num : max_frame_num,
+	       hw->avld + AVLD_MAX_FRAME_NUM);
+	writel(sh->field_pic ? 2 * sh->frame_num + 1 : sh->frame_num,
+	       hw->avld + AVLD_CURR_PIC_NUM);
 	for (i = 0; i < 32; i++) {
 		writel(lower_32_bits(cur_y), hw->mc + MC_P_LIST_Y(i));
 		writel(0, hw->amv + AMV_P_POC(i));
@@ -503,44 +554,54 @@ static int vdec_h264_mt6765_set_lists(struct vdec_h264_mt6765_inst *inst,
 	writel(0, hw->mc + MC_B0_BOTTOM_MASK);
 	writel(0, hw->mc + MC_B1_BOTTOM_MASK);
 
+	inst->direct_8x8 = direct_8x8;
+	if (direct_8x8)
+		mt6765_setbits(hw->amv + AMV_CTRL220, AMV_CTRL220_DIRECT_8X8);
+
 	if (sh->slice_type == SLICE_P || sh->slice_type == SLICE_SP) {
-		v4l2_h264_build_p_ref_list(&builder, p0);
+		v4l2_h264_build_p_ref_list(&builder, l0);
 		for (i = 0; i < n; i++) {
-			ret = vdec_h264_mt6765_get_ref(inst, dp, &p0[i], &ref);
+			ret = vdec_h264_mt6765_get_ref(inst, dp, &builder, &l0[i], &ref);
 			if (ret)
 				return ret;
-			writel(lower_32_bits(ref.y), hw->mc + MC_P_LIST_Y(i));
-			writel(vdec_h264_mt6765_picnum(&ref), hw->avld + AVLD_P_PICNUM(i));
-			writel(vdec_h264_mt6765_poc_word(&ref, false), hw->amv + AMV_P_POC(2 * i));
-			writel(vdec_h264_mt6765_poc_word(&ref, true), hw->amv + AMV_P_POC(2 * i + 1));
+			vdec_h264_mt6765_set_entry(inst, &ref, i, MC_P_LIST_Y(0),
+						   AVLD_P_PICNUM(0), AMV_P_POC(0),
+						   MC_P_BOTTOM_MASK);
 		}
 	} else if (sh->slice_type == SLICE_B) {
-		bool direct_8x8 = sps->flags & V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE;
-
-		v4l2_h264_build_b_ref_lists(&builder, b0, b1);
-		if (direct_8x8)
-			mt6765_setbits(hw->amv + AMV_CTRL220, AMV_CTRL220_DIRECT_8X8);
-
+		v4l2_h264_build_b_ref_lists(&builder, l0, l1);
 		for (i = 0; i < n; i++) {
-			ret = vdec_h264_mt6765_get_ref(inst, dp, &b0[i], &ref);
+			ret = vdec_h264_mt6765_get_ref(inst, dp, &builder, &l0[i], &ref);
 			if (ret)
 				return ret;
-			writel(lower_32_bits(ref.y), hw->mc + MC_B0_LIST_Y(i));
-			writel(vdec_h264_mt6765_picnum(&ref), hw->avld + AVLD_B0_PICNUM(i));
-			writel(vdec_h264_mt6765_poc_word(&ref, false), hw->amv + AMV_B0_POC(2 * i));
-			writel(vdec_h264_mt6765_poc_word(&ref, true), hw->amv + AMV_B0_POC(2 * i + 1));
+			vdec_h264_mt6765_set_entry(inst, &ref, i, MC_B0_LIST_Y(0),
+						   AVLD_B0_PICNUM(0), AMV_B0_POC(0),
+						   MC_B0_BOTTOM_MASK);
 
-			ret = vdec_h264_mt6765_get_ref(inst, dp, &b1[i], &ref);
+			ret = vdec_h264_mt6765_get_ref(inst, dp, &builder, &l1[i], &ref);
 			if (ret)
 				return ret;
-			writel(lower_32_bits(ref.y), hw->mc + MC_B1_LIST_Y(i));
-			writel(vdec_h264_mt6765_picnum(&ref), hw->avld + AVLD_B1_PICNUM(i));
-			writel(vdec_h264_mt6765_poc_word(&ref, false), hw->amv + AMV_B1_POC(2 * i));
-			writel(vdec_h264_mt6765_poc_word(&ref, true), hw->amv + AMV_B1_POC(2 * i + 1));
-			/* Co-located MVs: top half, then bottom half. */
-			writel(lower_32_bits(ref.mv) >> 4, hw->amv + AMV_COL_MV(2 * i));
-			writel((lower_32_bits(ref.mv) >> 4) + (direct_8x8 ? 2 : 4),
-			       hw->amv + AMV_COL_MV(2 * i + 1));
+			vdec_h264_mt6765_set_entry(inst, &ref, i, MC_B1_LIST_Y(0),
+						   AVLD_B1_PICNUM(0), AMV_B1_POC(0),
+						   MC_B1_BOTTOM_MASK);
+
+			/*
+			 * Co-located MVs of the L1 entry: one word per field
+			 * reference, or top half then bottom half of a frame.
+			 */
+			val = lower_32_bits(ref.mv) >> 4;
+			switch (ref.fields) {
+			case V4L2_H264_TOP_FIELD_REF:
+				writel(val, hw->amv + AMV_COL_MV(i));
+				break;
+			case V4L2_H264_BOTTOM_FIELD_REF:
+				writel(val + col_bottom, hw->amv + AMV_COL_MV(i));
+				break;
+			default:
+				writel(val, hw->amv + AMV_COL_MV(2 * i));
+				writel(val + col_bottom, hw->amv + AMV_COL_MV(2 * i + 1));
+				break;
+			}
 		}
 	}
 
@@ -548,11 +609,19 @@ static int vdec_h264_mt6765_set_lists(struct vdec_h264_mt6765_inst *inst,
 }
 
 static void vdec_h264_mt6765_set_poc(struct vdec_h264_mt6765_inst *inst,
-				     const struct v4l2_ctrl_h264_decode_params *dp)
+				     const struct v4l2_ctrl_h264_decode_params *dp,
+				     const struct mt6765_h264_shdr *sh)
 {
 	struct mt6765_vdec_hw *hw = &inst->hw;
 	s32 top = dp->top_field_order_cnt;
 	s32 bot = dp->bottom_field_order_cnt;
+
+	/* A field only has its own POC. */
+	if (sh->field_pic) {
+		writel((sh->bottom_field ? bot : top) & AMV_POC_MASK,
+		       hw->amv + AMV_CUR_POC);
+		return;
+	}
 
 	writel(top & AMV_POC_MASK, hw->amv + AMV_CUR_TOP_POC);
 	writel(bot & AMV_POC_MASK, hw->amv + AMV_CUR_BOT_POC);
@@ -567,8 +636,11 @@ static int vdec_h264_mt6765_start(struct vdec_h264_mt6765_inst *inst,
 {
 	struct mt6765_vdec_hw *hw = &inst->hw;
 	u32 w = inst->width_mbs * 16, h = inst->height_mbs * 16;
+	/* A field covers every other line of the frame. */
+	u32 pic_h_mbs = sh->field_pic ? inst->height_mbs / 2 : inst->height_mbs;
 	u32 coff = inst->chroma_offset;
 	u32 y32 = lower_32_bits(y);
+	u32 cur_mv = lower_32_bits(mv) >> 4;
 	u32 val;
 	int ret;
 
@@ -589,7 +661,7 @@ static int vdec_h264_mt6765_start(struct vdec_h264_mt6765_inst *inst,
 	writel(1, hw->mc + MC_CTRL250);
 	writel(3, hw->mc + MC_CTRL238);
 	writel(inst->width_mbs - 1, hw->mc + MC_OUT_MB_W_M1);
-	writel(inst->height_mbs - 1, hw->mc + MC_OUT_MB_H_M1);
+	writel(pic_h_mbs - 1, hw->mc + MC_OUT_MB_H_M1);
 	writel(pitch_mbs, hw->mc + MC_OUT_PITCH_MB);
 	writel((y32 + coff + coff / 2) >> 4, hw->mc + MC_OUT_END);
 	writel(y32 >> 4, hw->mc + MC_OUT_START);
@@ -600,7 +672,10 @@ static int vdec_h264_mt6765_start(struct vdec_h264_mt6765_inst *inst,
 	writel(pitch_mbs, hw->mc + MC_PITCH_MB2);
 
 	writel(0xf900a03b, hw->avld + AVLD_MODE2C8);
-	writel(lower_32_bits(mv) >> 4, hw->amv + AMV_CUR_MV);
+	/* A bottom field writes the bottom half of the frame's MV buffer. */
+	if (sh->field_pic && sh->bottom_field)
+		cur_mv += inst->direct_8x8 ? 2 : 4;
+	writel(cur_mv, hw->amv + AMV_CUR_MV);
 
 	val = (sh->slice_qp_delta & 0x7f) |
 	      (sh->disable_deblocking_filter_idc & 0x3) << 7 |
@@ -623,10 +698,15 @@ static int vdec_h264_mt6765_start(struct vdec_h264_mt6765_inst *inst,
 	}
 
 	mt6765_setbits(hw->mc + MC_CTRL5E4, 0x1000);
-	mt6765_clrbits(hw->pp + PP_CTRL3C, BIT(28));
+	/*
+	 * Interleaved frame output, for frames and fields alike. Stock only
+	 * takes the other branch (PP_CTRL3C bit 28 cleared, this bit cleared)
+	 * when it hands interlaced output to its deinterlacer.
+	 */
+	mt6765_setbits(hw->mc + MC_CTRL920, BIT(24));
 	writel((readl(hw->mc + MC_CTRL768) & ~0x7) | 4, hw->mc + MC_CTRL768);
 	mt6765_setbits(hw->misc + MISC_CTRLF0, BIT(0));
-	writel(inst->width_mbs * inst->height_mbs, hw->top + VLDTOP_PIC_TOTAL_MBS);
+	writel(inst->width_mbs * pic_h_mbs, hw->top + VLDTOP_PIC_TOTAL_MBS);
 	writel(0xffffffff, hw->top + VLDTOP_ERR_MASK0);
 	writel(lower_32_bits(inst->rowbuf_a.dma_addr), hw->mc + MC_ROWBUF_A);
 	writel(lower_32_bits(inst->rowbuf_b.dma_addr), hw->mc + MC_ROWBUF_B);
@@ -691,9 +771,6 @@ static int vdec_h264_mt6765_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	if (sps->chroma_format_idc > 1 || sps->bit_depth_luma_minus8 ||
 	    sps->bit_depth_chroma_minus8)
 		return -EOPNOTSUPP;
-	if (dp->flags & V4L2_H264_DECODE_PARAM_FLAG_FIELD_PIC)
-		return -EOPNOTSUPP;	/* TODO: PAFF */
-
 	inst->width_mbs = sps->pic_width_in_mbs_minus1 + 1;
 	inst->height_mbs = (sps->pic_height_in_map_units_minus1 + 1) *
 			   (sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY ? 1 : 2);
@@ -709,7 +786,19 @@ static int vdec_h264_mt6765_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 	if (!mv)
 		return -ENOMEM;
 
-	inst->chroma_offset = fb->base_c.dma_addr - fb->base_y.dma_addr;
+	/*
+	 * The core finds the chroma of every reference at the same offset
+	 * from its luma. When both planes are one buffer, imported twice,
+	 * the chroma plane starts right after the luma plane.
+	 */
+	if (fb->base_c.dma_addr == fb->base_y.dma_addr) {
+		if (vb2_plane_size(&dst->m2m_buf.vb.vb2_buf, 0) <
+		    fb->base_y.size + fb->base_c.size)
+			return -EINVAL;
+		inst->chroma_offset = fb->base_y.size;
+	} else {
+		inst->chroma_offset = fb->base_c.dma_addr - fb->base_y.dma_addr;
+	}
 	if (upper_32_bits(fb->base_y.dma_addr) || upper_32_bits(bs->dma_addr) ||
 	    (inst->chroma_offset & 0xff))
 		return -EINVAL;
@@ -752,7 +841,7 @@ static int vdec_h264_mt6765_decode(void *h_vdec, struct mtk_vcodec_mem *bs,
 					 fb->base_y.dma_addr, mv->dma_addr);
 	if (ret)
 		goto err_reset;
-	vdec_h264_mt6765_set_poc(inst, dp);
+	vdec_h264_mt6765_set_poc(inst, dp, &sh);
 	vdec_h264_mt6765_set_sps_pps(inst, sps, pps, sm);
 	vdec_h264_mt6765_set_shdr1(inst, &sh);
 

@@ -111,7 +111,8 @@ static int mtk_vcodec_get_reg_bases(struct mtk_vcodec_dec_dev *dev)
 		"hwd",
 		"hwq",
 		"hwb",
-		"hwg"
+		"hwg",
+		"hevc"
 	};
 
 	/*
@@ -146,12 +147,26 @@ static int mtk_vcodec_get_reg_bases(struct mtk_vcodec_dec_dev *dev)
 			dev_dbg(&pdev->dev, "reg[%d] base=%p", i, dev->reg_base[i]);
 		}
 	} else {
-		for (i = 0; i < reg_num; i++) {
-			dev->reg_base[i+1] = devm_platform_ioremap_resource_byname(pdev, mtk_dec_reg_names[i]);
-			if (IS_ERR(dev->reg_base[i+1]))
-				return PTR_ERR(dev->reg_base[i+1]);
+		int mapped = 0;
+
+		/* Map every block the devicetree names; cores lack some. */
+		for (i = 0; i < ARRAY_SIZE(mtk_dec_reg_names); i++) {
+			if (!platform_get_resource_byname(pdev, IORESOURCE_MEM,
+							  mtk_dec_reg_names[i]))
+				continue;
+
+			dev->reg_base[i + 1] =
+				devm_platform_ioremap_resource_byname(pdev, mtk_dec_reg_names[i]);
+			if (IS_ERR(dev->reg_base[i + 1]))
+				return PTR_ERR(dev->reg_base[i + 1]);
 
 			dev_dbg(&pdev->dev, "reg[%d] base=%p", i + 1, dev->reg_base[i + 1]);
+			mapped++;
+		}
+
+		if (mapped != reg_num) {
+			dev_err(&pdev->dev, "Unknown register names\n");
+			return -EINVAL;
 		}
 
 		dev->vdecsys_regmap = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
@@ -198,6 +213,45 @@ static int mtk_vcodec_init_dec_resources(struct mtk_vcodec_dec_dev *dev)
 
 	pm_runtime_enable(&pdev->dev);
 	return 0;
+}
+
+/*
+ * With the upstream IOMMU driver, the IOMMU links each client to its SMI
+ * local arbiter. Vendor IOMMU drivers do not, so the firmware-less cores
+ * link the arbiters listed in "mediatek,larbs" themselves: the link powers
+ * an arbiter up whenever the decoder is runtime-resumed.
+ */
+static int mtk_vcodec_dec_link_larbs(struct mtk_vcodec_dec_dev *dev)
+{
+	struct device *d = &dev->plat_dev->dev;
+	struct platform_device *larb;
+	struct device_node *np;
+	struct device_link *link;
+	int i;
+
+	for (i = 0; ; i++) {
+		np = of_parse_phandle(d->of_node, "mediatek,larbs", i);
+		if (!np)
+			return 0;
+
+		larb = of_find_device_by_node(np);
+		of_node_put(np);
+		if (!larb)
+			return -EPROBE_DEFER;
+
+		if (!larb->dev.driver) {
+			put_device(&larb->dev);
+			return -EPROBE_DEFER;
+		}
+
+		link = device_link_add(d, &larb->dev,
+				       DL_FLAG_PM_RUNTIME | DL_FLAG_AUTOREMOVE_CONSUMER);
+		put_device(&larb->dev);
+		if (!link) {
+			dev_err(d, "Failed to link larb %d\n", i);
+			return -EINVAL;
+		}
+	}
 }
 
 static int fops_vcodec_open(struct file *file)
@@ -383,6 +437,12 @@ static int mtk_vcodec_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err(&pdev->dev, "Failed to init dec resources");
 		goto err_dec_pm;
+	}
+
+	if (dev->vdec_pdata->no_firmware) {
+		ret = mtk_vcodec_dec_link_larbs(dev);
+		if (ret)
+			goto err_res;
 	}
 
 	if (IS_VDEC_LAT_ARCH(dev->vdec_pdata->hw_arch)) {

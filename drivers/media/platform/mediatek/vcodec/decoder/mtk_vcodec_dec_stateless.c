@@ -158,6 +158,24 @@ static const struct mtk_stateless_control mtk_stateless_controls[] = {
 	},
 	{
 		.cfg = {
+			.id = V4L2_CID_STATELESS_MPEG2_SEQUENCE,
+		},
+		.codec_type = V4L2_PIX_FMT_MPEG2_SLICE,
+	},
+	{
+		.cfg = {
+			.id = V4L2_CID_STATELESS_MPEG2_PICTURE,
+		},
+		.codec_type = V4L2_PIX_FMT_MPEG2_SLICE,
+	},
+	{
+		.cfg = {
+			.id = V4L2_CID_STATELESS_MPEG2_QUANTISATION,
+		},
+		.codec_type = V4L2_PIX_FMT_MPEG2_SLICE,
+	},
+	{
+		.cfg = {
 			.id = V4L2_CID_STATELESS_AV1_SEQUENCE,
 
 		},
@@ -583,6 +601,7 @@ static void mtk_vcodec_add_formats(unsigned int fourcc,
 	case V4L2_PIX_FMT_VP9_FRAME:
 	case V4L2_PIX_FMT_HEVC_SLICE:
 	case V4L2_PIX_FMT_AV1_FRAME:
+	case V4L2_PIX_FMT_MPEG2_SLICE:
 		mtk_video_formats[count_formats].fourcc = fourcc;
 		mtk_video_formats[count_formats].type = MTK_FMT_DEC;
 		mtk_video_formats[count_formats].num_planes = 1;
@@ -655,6 +674,10 @@ static void mtk_vcodec_get_supported_formats(struct mtk_vcodec_dec_ctx *ctx)
 		mtk_vcodec_add_formats(V4L2_PIX_FMT_AV1_FRAME, ctx);
 		out_format_count++;
 	}
+	if (ctx->dev->dec_capability & MTK_VDEC_FORMAT_MPEG2_SLICE) {
+		mtk_vcodec_add_formats(V4L2_PIX_FMT_MPEG2_SLICE, ctx);
+		out_format_count++;
+	}
 
 	if (cap_format_count)
 		default_cap_format = mtk_video_formats[cap_format_count - 1];
@@ -678,6 +701,11 @@ static void mtk_init_vdec_params(struct mtk_vcodec_dec_ctx *ctx)
 	/* Support request api for output plane */
 	src_vq->supports_requests = true;
 	src_vq->requires_requests = true;
+
+	/* The two fields of a frame are decoded into one capture buffer. */
+	if (ctx->dev->vdec_pdata->no_firmware)
+		src_vq->subsystem_flags |=
+			VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF;
 }
 
 static int vb2ops_vdec_out_buf_validate(struct vb2_buffer *vb)
@@ -738,6 +766,8 @@ const struct mtk_vcodec_dec_pdata mtk_vdec_6765_pdata = {
 	.hw_arch = MTK_VDEC_PURE_SINGLE_CORE,
 	.no_firmware = true,
 	.nofw_capability = MTK_VDEC_FORMAT_H264_SLICE | MTK_VDEC_FORMAT_MM21 |
+			   MTK_VDEC_FORMAT_MPEG2_SLICE |
+			   MTK_VDEC_FORMAT_HEVC_FRAME |
 			   VCODEC_CAPABILITY_4K_DISABLED,
 	.hw_active_mask = BIT(12),
 	.hw_active_high = true,

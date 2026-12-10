@@ -56,6 +56,8 @@ extern const struct vdec_common_if vdec_h264_if;
 extern const struct vdec_common_if vdec_h264_slice_if;
 extern const struct vdec_common_if vdec_h264_slice_multi_if;
 extern const struct vdec_common_if vdec_h264_slice_mt6765_if;
+extern const struct vdec_common_if vdec_hevc_slice_mt6765_if;
+extern const struct vdec_common_if vdec_mpeg2_slice_mt6765_if;
 extern const struct vdec_common_if vdec_vp8_if;
 extern const struct vdec_common_if vdec_vp8_slice_if;
 extern const struct vdec_common_if vdec_vp9_if;

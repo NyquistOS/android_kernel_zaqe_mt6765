@@ -53,8 +53,19 @@ int vdec_if_init(struct mtk_vcodec_dec_ctx *ctx, unsigned int fourcc)
 		ctx->hw_id = IS_VDEC_LAT_ARCH(hw_arch) ? MTK_VDEC_LAT0 : MTK_VDEC_CORE;
 		break;
 	case V4L2_PIX_FMT_HEVC_SLICE:
-		ctx->dec_if = &vdec_hevc_slice_multi_if;
-		ctx->hw_id = MTK_VDEC_LAT0;
+		if (ctx->dev->vdec_pdata->no_firmware) {
+			ctx->dec_if = &vdec_hevc_slice_mt6765_if;
+			ctx->hw_id = MTK_VDEC_CORE;
+		} else {
+			ctx->dec_if = &vdec_hevc_slice_multi_if;
+			ctx->hw_id = MTK_VDEC_LAT0;
+		}
+		break;
+	case V4L2_PIX_FMT_MPEG2_SLICE:
+		if (!ctx->dev->vdec_pdata->no_firmware)
+			return -EINVAL;
+		ctx->dec_if = &vdec_mpeg2_slice_mt6765_if;
+		ctx->hw_id = MTK_VDEC_CORE;
 		break;
 	case V4L2_PIX_FMT_AV1_FRAME:
 		ctx->dec_if = &vdec_av1_slice_lat_if;

@@ -186,6 +186,7 @@ struct mt6765_vdec_hw {
 	void __iomem *avld;
 	void __iomem *amv;
 	void __iomem *pp;
+	void __iomem *hevc;	/* HEVC_VLD; NULL if the devicetree omits it */
 	struct regmap *sys;
 	struct device *dev;
 };
