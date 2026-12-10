@@ -351,6 +351,7 @@ static const struct regmap_config msa311_regmap_config = {
  * @chip_name: Chip name in the format "msa311-%02x" % partid
  * @new_data_trig: Optional NEW_DATA interrupt driven trigger used
  *                 to notify external consumers a new sample is ready
+ * @orientation: Sensor mounting matrix
  */
 struct msa311_priv {
 	struct regmap *regs;
@@ -361,6 +362,7 @@ struct msa311_priv {
 	char *chip_name;
 
 	struct iio_trigger *new_data_trig;
+	struct iio_mount_matrix orientation;
 };
 
 enum msa311_si {
@@ -368,6 +370,20 @@ enum msa311_si {
 	MSA311_SI_Y,
 	MSA311_SI_Z,
 	MSA311_SI_TIMESTAMP,
+};
+
+static const struct iio_mount_matrix *
+msa311_get_mount_matrix(const struct iio_dev *indio_dev,
+			const struct iio_chan_spec *chan)
+{
+	struct msa311_priv *msa311 = iio_priv(indio_dev);
+
+	return &msa311->orientation;
+}
+
+static const struct iio_chan_spec_ext_info msa311_ext_info[] = {
+	IIO_MOUNT_MATRIX(IIO_SHARED_BY_TYPE, msa311_get_mount_matrix),
+	{ }
 };
 
 #define MSA311_ACCEL_CHANNEL(axis) {                                        \
@@ -388,6 +404,7 @@ enum msa311_si {
 		.endianness = IIO_LE,                                       \
 	},                                                                  \
 	.datasheet_name = "ACC_"#axis,                                      \
+	.ext_info = msa311_ext_info,                                        \
 }
 
 static const struct iio_chan_spec msa311_channels[] = {
@@ -1173,6 +1190,10 @@ static int msa311_probe(struct i2c_client *i2c)
 	err = devm_regulator_get_enable(dev, "vdd");
 	if (err)
 		return dev_err_probe(dev, err, "can't get vdd supply\n");
+
+	err = iio_read_mount_matrix(dev, &msa311->orientation);
+	if (err)
+		return dev_err_probe(dev, err, "can't read mount matrix\n");
 
 	err = msa311_check_partid(msa311);
 	if (err)
